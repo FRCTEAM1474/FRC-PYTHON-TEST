@@ -31,16 +31,26 @@ WHEEL_DIAMETER_M = 0.1016
 # SPARK MAX settings
 DRIVE_CURRENT_LIMIT = 40
 STEER_CURRENT_LIMIT = 20
-RAMP_RATE = 0.25
+DRIVE_RAMP_RATE = 0.25
+STEER_RAMP_RATE = 0.05  # Reduced steering lag; tune only after verifying feedback direction
 NOMINAL_VOLTAGE = 12.0
 
 # Drive speed and power settings
-MAX_SPEED_MPS = 4.4196
-MAX_TRANSLATION = 1.0
-MAX_ROTATION = 1.5
+
+# Theoretical maximum speed based on wheel diameter and drive gear ratio.
+# MAX_SPEED_MPS = 4.4196
+# MAX_TRANSLATION = 4.4196
+
+# For safety, limit the maximum speed to 4 m/s.
+MAX_SPEED_MPS = 4
+MAX_TRANSLATION = 2
+MAX_ROTATION = 2.5
 
 DRIVE_POWER_LIMIT = 1.0
 STEER_POWER_LIMIT = 0.5
+STEER_KP = 0.6
+
+
 
 # Pigeon 2
 PIGEON_ID = 14
@@ -142,7 +152,7 @@ class SwerveModule:
         )
 
         drive_settings.openLoopRampRate(
-            RAMP_RATE
+            DRIVE_RAMP_RATE
         )
 
         drive_settings.voltageCompensation(
@@ -163,7 +173,12 @@ class SwerveModule:
         )
 
         steer_settings.openLoopRampRate(
-            RAMP_RATE
+            STEER_RAMP_RATE
+        )
+
+        # Hold steering better when the command reaches zero.
+        steer_settings.setIdleMode(
+            rev.SparkBaseConfig.IdleMode.kBrake
         )
 
         steer_settings.voltageCompensation(
@@ -207,8 +222,10 @@ class SwerveModule:
         # ==================================
 
         self.steer_pid = PIDController(
-            0.6, 0.0, 0.0
+            STEER_KP, 0.0, 0.0
         )
+
+        self.debug_counter = 0
 
         self.steer_pid.enableContinuousInput(
             -math.pi,
@@ -241,6 +258,9 @@ class SwerveModule:
 
         if current_angle is None:
             self.stop()
+            wpilib.SmartDashboard.putBoolean(
+                f"{self.name} Encoder OK", False
+            )
             return False
 
         # Optimize steering direction
@@ -275,19 +295,31 @@ class SwerveModule:
             drive_output * self.drive_sign
         )
 
-        # ==================================
-        # SMARTDASHBOARD DIAGNOSTICS
-        # ==================================
-
-        wpilib.SmartDashboard.putNumber(
-            f"{self.name} Drive Output",
-            drive_output * self.drive_sign
-        )
-
-        wpilib.SmartDashboard.putNumber(
-            f"{self.name} Angle Deg",
-            current_angle.degrees()
-        )
+        # Diagnostics at 10 Hz to reduce NetworkTables traffic.
+        self.debug_counter += 1
+        if self.debug_counter % 5 == 0:
+            angle_error = math.atan2(
+                math.sin(desired_state.angle.radians() - current_angle.radians()),
+                math.cos(desired_state.angle.radians() - current_angle.radians())
+            )
+            wpilib.SmartDashboard.putBoolean(
+                f"{self.name} Encoder OK", True
+            )
+            wpilib.SmartDashboard.putNumber(
+                f"{self.name} Angle Deg", current_angle.degrees()
+            )
+            wpilib.SmartDashboard.putNumber(
+                f"{self.name} Target Deg", desired_state.angle.degrees()
+            )
+            wpilib.SmartDashboard.putNumber(
+                f"{self.name} Error Deg", math.degrees(angle_error)
+            )
+            wpilib.SmartDashboard.putNumber(
+                f"{self.name} Steer Output", steer_output * self.steer_sign
+            )
+            wpilib.SmartDashboard.putNumber(
+                f"{self.name} Drive Output", drive_output * self.drive_sign
+            )
 
         return True
 
@@ -357,7 +389,27 @@ class MyRobot(wpilib.TimedRobot):
             ),
         )
 
+        self.robot_debug_counter = 0
         print("Swerve initialized!")
+
+    def robotPeriodic(self):
+        # Also runs while disabled, so module encoder direction can be
+        # verified by hand with all motor outputs disabled.
+        self.robot_debug_counter += 1
+        if self.robot_debug_counter % 5 != 0:
+            return
+
+        for name, module in self.modules.items():
+            angle = module.get_angle()
+            if angle is None:
+                wpilib.SmartDashboard.putBoolean(f"{name} Encoder OK", False)
+            else:
+                wpilib.SmartDashboard.putBoolean(f"{name} Encoder OK", True)
+                wpilib.SmartDashboard.putNumber(f"{name} Angle Deg", angle.degrees())
+
+        yaw = self.gyro.get_yaw()
+        if yaw.status.is_ok():
+            wpilib.SmartDashboard.putNumber("Pigeon Yaw Deg", yaw.value)
 
     # ======================================
     # TELEOPERATED CONTROL
@@ -369,9 +421,6 @@ class MyRobot(wpilib.TimedRobot):
             self.stop_all()
             self.reset_gyro_for_alliance()
             return
-        vx = -deadband(
-            self.controller.getLeftY()
-        ) * MAX_TRANSLATION
         vx = -deadband(
             self.controller.getLeftY()
         ) * MAX_TRANSLATION
@@ -437,6 +486,9 @@ class MyRobot(wpilib.TimedRobot):
 
     # ======================================
     # STOP ALL MODULES
+    
+    # ROBOT DEPLOY COMMAND: 
+    # py -3 -m robotpy deploy --skip-tests
     # ======================================
 
     def stop_all(self):
